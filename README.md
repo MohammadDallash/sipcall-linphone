@@ -41,6 +41,15 @@ perfect with the same account. `sipcall` is for scripting and for the computer s
 - **Windows** 10 or 11 (x64): Visual Studio Build Tools (C++), Git and OpenSSL to build; nothing
   extra to run. `--say` uses Windows' built-in speech
 
+## Get the code
+
+```bash
+git clone https://github.com/MohammadDallash/sipcall-linphone.git
+cd sipcall-linphone
+```
+
+The setup steps below run from this folder.
+
 ## Your two accounts
 
 `sipcall` needs two free accounts on sip.linphone.org, one for each end of the call. Create
@@ -251,14 +260,15 @@ All made against baresip/libre **4.12.0**; `scripts/build.sh` (Windows: `scripts
 | `libre-0001-sip-allow-sips-routes` | Linphone adds a `sips:` Record-Route on TLS calls; libre refused it with *Function not implemented*, so the call dropped right after being answered |
 | `libre-0002-ice-pass-media-before-validation` | libre threw away the phone's audio until an ICE pair was validated; SRTP already authenticates every packet |
 | `baresip-0001-ice-fallback-relay-only-faster-checks` | ICE failure left the call silent; now falls back to the default (relay) address. Adds `ice_remote_relay_only` so only the phone's relay candidate is checked — its host/srflx candidates never answer here and, checked first and one at a time, made the relay check too late. Also fewer/more retransmits accordingly |
-| `baresip-0002-stream-keep-ice-selected-address` | After ICE picked the relay, the phone's re-INVITE answer carried its unreachable srflx address and baresip switched Claude's audio there, so the phone heard nothing |
+| `baresip-0002-stream-keep-ice-selected-address` | After ICE picked the relay, the phone's re-INVITE answer carried its unreachable srflx address and baresip switched the call's audio there, so the phone heard nothing |
+| `baresip-0003-windows-getopt` | baresip's command-line parsing needs `getopt()`, which Windows' compiler doesn't have, so the Windows build failed; adds a small one, used on Windows only |
 
 ## What we found along the way
 
 - **No password prompt:** baresip doesn't ask for one; it must be `auth_pass` in the account
   line (sipcall injects it from the Keychain, keyring or Credential Manager).
 - **488 Not Acceptable:** the phone's Linphone requires encrypted audio → `mediaenc=srtp-mand`.
-- **Only TLS reaches the server** from this network (plain TCP/UDP to 5060 get no reply).
+- **Only TLS reached the server** from the network it was tested on (plain TCP/UDP to 5060 get no reply).
 - **Homebrew's baresip has only G.711** (telephone quality) → Opus module built separately.
 - **macOS `say` WAVs** have extra chunks baresip's `aufile` rejects → rewritten with Python's `wave`.
 - **`stun.linphone.org`** replies are rejected by baresip's NAT modules → Google STUN is used.
@@ -286,7 +296,8 @@ All made against baresip/libre **4.12.0**; `scripts/build.sh` (Windows: `scripts
 
 ```
 bin/sipcall             the launcher (macOS and Linux)
-bin/sipcall.cmd              Windows launcher (runs sipcall-core.ps1)
+bin/sipcall.cmd         the launcher on Windows (runs bin/sipcall-core.ps1)
+bin/sipcall-core.ps1    the Windows launcher's PowerShell part
 patches/                source patches for libre and baresip 4.12.0
 scripts/build.sh        download sources, patch, build into build/out
 scripts/install.sh      install into ~/.local (build/out, or prebuilt/ on macOS)
