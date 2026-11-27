@@ -24,7 +24,7 @@ assistants, which shouldn't wait for the call (it also hangs up by itself after 
 | `--say` speech heard on the phone | ✅ most calls |
 | Audio quality | ⚠️ ~20% packet loss through Linphone's relay, so some cutting |
 | Linux (Debian trixie) | ✅ builds, registers, `--say` call heard clearly (~5% loss) |
-| Windows 10/11 (x64) | 🧪 written, not yet tested on a Windows machine |
+| Windows (x64) | ✅ tested: builds, registers over TLS, establishes calls, and sends `--say` audio |
 
 For everyday calls, the official **Linphone app** (`brew install --cask linphone`) sounds
 perfect with the same account. `sipcall` is for scripting and for the computer speaking text.
@@ -170,7 +170,7 @@ setx SIPCALL_TARGET my-phone
 On the first call, Windows Firewall asks whether baresip may use the network: allow it on
 private networks, or calls have no audio. Microphone and speaker are Windows' defaults (WASAPI).
 
-Differences from macOS/Linux: `sipcall` is `bin\sipcall.cmd` + `bin\sipcall.ps1` (Windows
+Differences from macOS/Linux: `sipcall` is `bin\sipcall.cmd` + `bin\sipcall-core.ps1` (Windows
 PowerShell), `--say` voices are Windows voices (`SIPCALL_VOICE="Microsoft Zira Desktop"`), and
 `sipcall` gives baresip the Windows root certificates so the server's TLS certificate is checked.
 
@@ -268,7 +268,7 @@ All made against baresip/libre **4.12.0**; `scripts/build.sh` (Windows: `scripts
 
 ```
 bin/sipcall             the launcher (macOS and Linux)
-bin/sipcall.cmd, .ps1   the launcher on Windows
+bin/sipcall.cmd              Windows launcher (runs sipcall-core.ps1)
 patches/                source patches for libre and baresip 4.12.0
 scripts/build.sh        download sources, patch, build into build/out
 scripts/install.sh      install into ~/.local (build/out, or prebuilt/ on macOS)

@@ -1,0 +1,69 @@
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -5,10 +5,47 @@
+  */
+ #include <stdlib.h>
++#include <string.h>
+ #ifdef HAVE_UNISTD_H
+ #include <unistd.h>
+ #endif
+ #ifdef HAVE_GETOPT
+ #include <getopt.h>
++#elif defined(_WIN32)
++static char *optarg;
++static int optind = 1;
++
++static int getopt(int argc, char *const argv[], const char *optstring)
++{
++	const char *opt;
++	char *arg;
++	char option;
++
++	if (optind >= argc)
++		return -1;
++
++	arg = argv[optind++];
++	if (arg[0] != '-' || !arg[1])
++		return -1;
++
++	option = arg[1];
++	if (option == '?')
++		return '?';
++
++	opt = strchr(optstring, option);
++	if (!opt)
++		return '?';
++
++	if (opt[1] == ':') {
++		if (arg[2])
++			optarg = arg + 2;
++		else if (optind < argc)
++			optarg = argv[optind++];
++		else
++			return '?';
++	}
++
++	return (unsigned char)option;
++}
+ #endif
+ #include <re.h>
+ #include <baresip.h>
+@@ -54,7 +91,7 @@ static void tmr_quit_handler(void *arg)
+ }
+ 
+ 
+-#ifdef HAVE_GETOPT
++#if defined(HAVE_GETOPT) || defined(_WIN32)
+ static void usage(void)
+ {
+ 	(void)re_fprintf(stderr,
+@@ -127,7 +164,7 @@ int main(int argc, char *argv[])
+ 
+ 	tmr_init(&tmr_quit);
+ 
+-#ifdef HAVE_GETOPT
++#if defined(HAVE_GETOPT) || defined(_WIN32)
+ 	for (;;) {
+ 		const int c = getopt(argc, argv, "46a:de:f:p:hu:n:vst:m:Tc");
+ 		if (0 > c)
