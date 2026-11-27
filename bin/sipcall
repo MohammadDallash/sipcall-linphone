@@ -1,0 +1,283 @@
+#!/bin/zsh
+# sipcall: call over a sip.linphone.org account with baresip plus this repo's patches
+# (see README.md). macOS uses Homebrew's baresip with the patched libre/libbaresip and the
+# self-built opus/ice modules; Linux uses the complete patched build from scripts/build.sh.
+#
+#   sipcall                 call the default contact
+#   sipcall <user|sip-uri>  call someone else, e.g. sipcall alice  or  sipcall sip:bob@example.org
+#   sipcall --listen        just register and wait for incoming calls
+#   sipcall --say "text" [user|sip-uri]
+#                           speak "text" into the call instead of the microphone; macOS uses
+#                           `say` (voice: SIPCALL_VOICE="Zoe (Premium)"), Linux uses espeak-ng
+#                           (voice: SIPCALL_VOICE=en-us) or piper (SIPCALL_PIPER_MODEL=voice.onnx)
+#   sipcall --notify "text" [user|sip-uri]
+#                           the same as --say, but in the background: returns at once, for
+#                           scripts and AI assistants; hangs up after SIPCALL_TIMEOUT (90) seconds
+#
+# Accounts (in ~/.zshenv, which zsh reads for every script, so AI assistants see them too):
+#   export SIPCALL_USER=<computer's account> SIPCALL_TARGET=<phone's account>
+#
+# Password store:
+#   macOS  Keychain:  security add-generic-password -s linphone-sip -a <your-sip-user> -w
+#   Linux  keyring:   secret-tool store --label=linphone-sip service linphone-sip account <your-sip-user>
+#          or a mode-600 file: ~/.config/sipcall/password
+
+SIP_USER="$SIPCALL_USER"
+SIP_DOMAIN="sip.linphone.org"
+DEFAULT_TARGET="$SIPCALL_TARGET"
+
+# Who is called: the argument after --say/--notify's text, or the first one; else SIPCALL_TARGET.
+case "$1" in
+	--say|--notify) who="$3" ;;
+	*) who="$1" ;;
+esac
+if [[ -z "$SIP_USER" || ( -z "$who" && -z "$DEFAULT_TARGET" ) ]]; then
+	echo "sipcall: set the account to call from and the default contact, e.g. in ~/.zshenv:" >&2
+	echo "  export SIPCALL_USER=<computer's account> SIPCALL_TARGET=<phone's account>" >&2
+	exit 1
+fi
+BASE_CONF="$HOME/.baresip"
+
+if [[ "$OSTYPE" == darwin* ]]; then
+	PATCHED_LIB="$HOME/.local/lib/baresip-patched"
+	# Homebrew's modules plus a self-built opus.so (Homebrew's baresip ships without Opus).
+	MODULES_DIR="$HOME/.local/lib/baresip-modules"
+
+	if [[ ! -e "$PATCHED_LIB/libre.45.dylib" ]]; then
+		echo "sipcall: patched libre not found in $PATCHED_LIB" >&2
+		exit 1
+	fi
+
+	if [[ "$(brew list --versions baresip 2>/dev/null)" != "baresip 4.12.0" ]]; then
+		echo "sipcall: Homebrew baresip is no longer 4.12.0; the patched libraries may not match." >&2
+		echo "         Rebuild them for the new version (see README.md, scripts/build.sh)." >&2
+	fi
+	baresip=(env DYLD_LIBRARY_PATH="$PATCHED_LIB" baresip)
+
+	pass="$(security find-generic-password -s linphone-sip -a "$SIP_USER" -w 2>/dev/null)"
+	if [[ -z "$pass" ]]; then
+		echo "sipcall: no password in Keychain. Store it once with:" >&2
+		echo "  security add-generic-password -s linphone-sip -a $SIP_USER -w" >&2
+		exit 1
+	fi
+else
+	PREFIX="${SIPCALL_BARESIP:-$HOME/.local/opt/baresip}"
+	MODULES_DIR="$PREFIX/lib/baresip/modules"
+
+	if [[ ! -x "$PREFIX/bin/baresip" ]]; then
+		echo "sipcall: patched baresip not found in $PREFIX (run scripts/build.sh and scripts/install.sh)" >&2
+		exit 1
+	fi
+	baresip=("$PREFIX/bin/baresip")
+
+	# The desktop keyring first; headless machines have none, so fall back to a private file.
+	pass=""
+	if command -v secret-tool >/dev/null; then
+		pass="$(secret-tool lookup service linphone-sip account "$SIP_USER" 2>/dev/null)"
+	fi
+	pwfile="${XDG_CONFIG_HOME:-$HOME/.config}/sipcall/password"
+	if [[ -z "$pass" && -e "$pwfile" ]]; then
+		if [[ -n "$(find "$pwfile" -perm /077)" ]]; then
+			echo "sipcall: $pwfile is readable by others; run: chmod 600 $pwfile" >&2
+			exit 1
+		fi
+		pass="$(< "$pwfile")"
+	fi
+	if [[ -z "$pass" ]]; then
+		echo "sipcall: no password found. Store it once in the keyring:" >&2
+		echo "  secret-tool store --label=linphone-sip service linphone-sip account $SIP_USER" >&2
+		echo "or, without a keyring, in a private file:" >&2
+		echo "  mkdir -p ${pwfile:h} && (umask 077; read -rs 'p?Password: '; print -r -- \$p > $pwfile)" >&2
+		exit 1
+	fi
+fi
+
+# --notify: run this script again with --say in the background and return at once.
+if [[ "$1" == "--notify" ]]; then
+	if [[ -z "$2" ]]; then
+		echo "sipcall: --notify needs the text to speak" >&2
+		exit 1
+	fi
+	shift
+	log="${TMPDIR:-/tmp}/sipcall-notify.log"
+	timeout="${SIPCALL_TIMEOUT:-90}"
+	(
+		# baresip reads commands from stdin, so keep it open (with nothing on it) past the timeout.
+		sleep $(( timeout + 5 )) | SIPCALL_TIMEOUT="$timeout" "${0:A}" --say "$@" > "$log" 2>&1 &
+		call=$!
+		# baresip's own timeout stops it gracefully, which can hang for good when the phone has
+		# already dropped the connection. Then stop this call's baresip outright; the --say run
+		# still deletes its temp config afterwards.
+		sleep $(( timeout + 15 ))
+		pkill -P $call -x baresip 2>/dev/null
+	) &!
+	echo "sipcall: calling in the background (log: $log)"
+	exit 0
+fi
+
+# Throwaway config dir so the password never sits in a file after the call.
+conf="$(mktemp -d)"
+trap 'rm -rf "$conf"' EXIT INT TERM
+for f in config contacts uuid; do
+	[[ -e "$BASE_CONF/$f" ]] && cp "$BASE_CONF/$f" "$conf/"
+done
+# sed -i differs between macOS and GNU, so edit through a temp file.
+conf_edit() { sed "$@" "$conf/config" > "$conf/config.new" && mv "$conf/config.new" "$conf/config"; }
+
+# Without ICE, Linphone's media relay drops about every other packet in both directions, whatever
+# address the SDP carries. With ICE and rtcp-mux, as the Linphone apps use, the call settles on
+# the relay's ICE ports and loses far less. SIPCALL_NAT picks how baresip advertises itself:
+#   ice   ICE candidates with rtcp-mux (default)
+#   stun  public address from a STUN lookup
+#   none  private address
+# baresip's NAT modules reject stun.linphone.org's replies, so Google's STUN server is used.
+stun="stunserver=stun:stun.l.google.com:19302"
+case "${SIPCALL_NAT:-ice}" in
+	none) nat="" ;;
+	stun) nat=";medianat=stun;$stun" ;;
+	ice)  nat=";medianat=ice;$stun;rtcp_mux=yes" ;;
+	*)    echo "sipcall: SIPCALL_NAT must be none, stun or ice" >&2; exit 1 ;;
+esac
+ptime="${SIPCALL_PTIME:-20}"
+(umask 077; print -r -- "<sip:$SIP_USER@$SIP_DOMAIN;transport=tls>;auth_pass=$pass;regint=600;mediaenc=srtp-mand;ptime=$ptime$nat" > "$conf/accounts")
+unset pass
+# The phone's host and srflx candidates are never reachable from here, and checking them first
+# made the relay check too late, so ICE (patched module) pairs with relay candidates only.
+[[ "$nat" == *ice* ]] && print "ice_remote_relay_only	yes" >> "$conf/config"
+
+speech_rate=8000
+if [[ -e "$MODULES_DIR/opus.so" ]]; then
+	# Opus first, so HD audio is used whenever the other side supports it; G.711 stays as fallback.
+	# Mono voice profile with in-band FEC, so a lost packet is rebuilt instead of heard as a gap.
+	conf_edit -e "s|^module_path.*|module_path		$MODULES_DIR|" \
+		-e 's|^#module\([[:space:]]*\)opus\.so|module\1opus.so|' \
+		-e 's|^#*opus_stereo.*|opus_stereo		no|' \
+		-e 's|^#*opus_sprop_stereo.*|opus_sprop_stereo	no|' \
+		-e 's|^#*opus_inbandfec.*|opus_inbandfec		yes|' \
+		-e 's|^#*opus_packet_loss.*|opus_packet_loss	15|' \
+		-e 's|^#*opus_application.*|opus_application	voip|' \
+		-e 's|^opus_bitrate.*|opus_bitrate		32000|'
+	speech_rate=48000
+fi
+
+# Linphone rejects unencrypted calls (488), and baresip's default config leaves SRTP off.
+conf_edit -e 's|^#module\([[:space:]]*\)srtp\.so|module\1srtp.so|'
+# Print packet loss and jitter when the call ends, to tell network trouble from local trouble.
+conf_edit -e 's|^rtp_stats.*|rtp_stats		yes|'
+print "module			rtcpsummary.so" >> "$conf/config"
+
+# Machines without a sound card (servers, containers) can't play the ringback tone or the call,
+# and a failed ringback ends the call. SIPCALL_PLAYER=none writes both to files in the throwaway
+# config dir instead (aufile can't write to /dev/null); any other value is a baresip device.
+# --say uses neither microphone nor speaker, so it defaults to none.
+player="$SIPCALL_PLAYER"
+[[ -z "$player" && "$1" == "--say" ]] && player=none
+if [[ "$player" == none ]]; then
+	player="aufile,$conf/heard.wav"
+	alert="aufile,$conf/alert.wav"
+else
+	alert="$player"
+fi
+if [[ -n "$player" ]]; then
+	[[ "$player" == aufile* ]] && conf_edit -e 's|^#module\([[:space:]]*\)aufile\.so|module\1aufile.so|'
+	conf_edit -e "s|^audio_player.*|audio_player		$player|" \
+		-e "s|^audio_alert.*|audio_alert		$alert|"
+fi
+
+if [[ "$1" == "--say" ]]; then
+	if [[ -z "$2" ]]; then
+		echo "sipcall: --say needs the text to speak" >&2
+		exit 1
+	fi
+	# 1s pause so the callee has the phone at their ear; the file only starts playing once media
+	# flows (after ICE), so a short pause is enough. Synthesize at the voice's native rate, then
+	# convert to the codec's rate (48 kHz Opus or 8 kHz G.711) with a high-quality resampler.
+	if [[ "$OSTYPE" == darwin* ]]; then
+		voice=()
+		if [[ -n "$SIPCALL_VOICE" ]]; then
+			# say silently falls back to another voice when the name is unknown.
+			if say -v '?' | grep -qF -- "$SIPCALL_VOICE "; then
+				voice=(-v "$SIPCALL_VOICE")
+			else
+				echo "sipcall: voice '$SIPCALL_VOICE' is not installed; using the system voice" >&2
+			fi
+		fi
+		pause=1000
+		say "${voice[@]}" -o "$conf/raw.aiff" "[[slnc $pause]] $2" || exit 1
+		afconvert -f WAVE -d LEI16@$speech_rate -c 1 -r 127 --src-complexity bats "$conf/raw.aiff" "$conf/raw.wav" || exit 1
+	else
+		if [[ -n "$SIPCALL_PIPER_MODEL" ]]; then
+			command -v piper >/dev/null || { echo "sipcall: SIPCALL_PIPER_MODEL is set but piper is not installed" >&2; exit 1; }
+			print -r -- "$2" | piper --model "$SIPCALL_PIPER_MODEL" --output_file "$conf/tts.wav" 2>/dev/null || exit 1
+		else
+			command -v espeak-ng >/dev/null || { echo "sipcall: --say needs espeak-ng (or piper, see README.md)" >&2; exit 1; }
+			voice=()
+			[[ -n "$SIPCALL_VOICE" ]] && voice=(-v "$SIPCALL_VOICE")
+			print -r -- "$2" | espeak-ng "${voice[@]}" --stdin -w "$conf/tts.wav" || exit 1
+		fi
+		command -v sox >/dev/null || { echo "sipcall: --say needs sox" >&2; exit 1; }
+		sox "$conf/tts.wav" -b 16 "$conf/raw.wav" channels 1 rate -v $speech_rate pad 1 || exit 1
+	fi
+	# WAVs from say and others can carry extra chunks before fmt, which baresip's aufile rejects;
+	# rewrite it plainly.
+	python3 -I -c 'import wave,sys; r=wave.open(sys.argv[1]); p=r.getparams(); d=r.readframes(r.getnframes()); w=wave.open(sys.argv[2],"wb"); w.setparams(p); w.writeframes(d); w.close()' \
+		"$conf/raw.wav" "$conf/say.wav" || exit 1
+	conf_edit -e 's|^#module\([[:space:]]*\)aufile\.so|module\1aufile.so|' \
+		-e "s|^audio_source.*|audio_source		aufile,$conf/say.wav|"
+	echo "sipcall: the call will hear your text instead of the microphone"
+	shift 2
+fi
+
+target="${1:-$DEFAULT_TARGET}"
+args=(-f "$conf")
+[[ -n "$nat" ]] && args+=(-4)
+# Quit after this many seconds, for unattended calls.
+[[ -n "$SIPCALL_TIMEOUT" ]] && args+=(-t "$SIPCALL_TIMEOUT")
+if [[ "$target" != "--listen" ]]; then
+	[[ "$target" == sip:* ]] || target="sip:$target@$SIP_DOMAIN"
+	echo "sipcall: will dial $target  (/hangup to end, /quit to exit)"
+	if [[ -z "$nat" ]]; then
+		args+=(-e "/dial $target")
+	else
+		# With STUN or ICE, a call dialled before registration has no local address yet and fails,
+		# so dial over baresip's local control socket once registration succeeds.
+		ctrl_port=$((20000 + RANDOM % 20000))
+		conf_edit -e 's|^#module_app\([[:space:]]*\)ctrl_tcp\.so|module_app\1ctrl_tcp.so|' \
+			-e "s|^ctrl_tcp_listen.*|ctrl_tcp_listen		127.0.0.1:$ctrl_port|"
+		python3 -I -c '
+import json, socket, sys, time
+port, target = int(sys.argv[1]), sys.argv[2]
+deadline = time.time() + 20
+while True:
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=1)
+        break
+    except OSError:
+        if time.time() > deadline:
+            sys.exit(1)
+        time.sleep(0.2)
+s.settimeout(5)
+buf = b""
+try:
+    while b"REGISTER_OK" not in buf:
+        data = s.recv(4096)
+        if not data:
+            sys.exit(1)
+        buf += data
+except socket.timeout:
+    pass  # registered before we connected; dial anyway
+msg = json.dumps({"command": "dial", "params": target, "token": "sipcall"}).encode()
+s.sendall(b"%d:%s," % (len(msg), msg))
+time.sleep(1)
+' "$ctrl_port" "$target" &
+	fi
+fi
+
+if [[ "$SIPCALL_TRACE" == "1" ]]; then
+	# SIP messages go to ~/sipcall-trace.log. It holds the call's SRTP keys: delete it afterwards.
+	echo "sipcall: tracing SIP messages to ~/sipcall-trace.log"
+	# -v adds the ICE module's per-candidate-pair dump, which shows why a connectivity check failed.
+	"${baresip[@]}" -s -v "${args[@]}" 2>&1 | tee ~/sipcall-trace.log
+else
+	"${baresip[@]}" "${args[@]}"
+fi
