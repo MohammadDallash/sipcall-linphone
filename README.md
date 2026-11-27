@@ -2,7 +2,8 @@
 
 Place SIP calls from a Mac, a Linux machine or a Windows PC over a free **sip.linphone.org** account, and have
 the computer **speak text into the call** — using [baresip](https://github.com/baresip/baresip)
-plus a few patches that make it work with Linphone's servers.
+plus a few patches that make it work with Linphone's servers. Built so an AI assistant such as
+Claude Code or Codex can **phone you** when it finishes a task or needs you.
 
 ```bash
 sipcall                              # a normal call: talk through the mic and speaker
@@ -202,6 +203,23 @@ Environment variables:
 | `SIPCALL_TIMEOUT` | none (`--notify`: 90) | Quit baresip after this many seconds, for unattended calls |
 | `SIPCALL_BARESIP` | `~/.local/opt/baresip` | Linux: where the patched baresip is installed (Windows: `%LOCALAPPDATA%\sipcall\baresip`) |
 | `SIPCALL_TRACE` | off | `1` writes SIP messages and ICE details to `~/sipcall-trace.log` (it contains the call's SRTP keys — delete it afterwards) |
+
+## Let your AI assistant call you
+
+Add this to your assistant's instructions file (`CLAUDE.md` for Claude Code, `AGENTS.md` for
+Codex and many others):
+
+```markdown
+When you are blocked waiting for my input, or you have finished a long task, phone me by
+running `sipcall --notify "<short message>"` in the terminal.
+```
+
+Allow the command in the assistant's settings so it doesn't ask first; for Claude Code, in
+`~/.claude/settings.json`:
+
+```json
+{ "permissions": { "allow": ["Bash(sipcall --notify:*)"] } }
+```
 
 ## How it works
 
